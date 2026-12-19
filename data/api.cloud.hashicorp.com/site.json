@@ -1,0 +1,6 @@
+{
+  "api_url": "https://api.cloud.hashicorp.com/vagrant/2022-09-30",
+  "box_url": "https://vagrantcloud.com",
+  "name": "hashicorp",
+  "created_at": "2026-12-19T03:06:07+00:00"
+}

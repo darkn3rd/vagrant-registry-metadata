@@ -1,0 +1,16 @@
+{
+  "snapshot": "2026-12-18",
+  "date": "2026-12-18",
+  "site": {
+    "name": "hashicorp",
+    "api_url": "https://api.cloud.hashicorp.com/vagrant/2022-09-30",
+    "box_url": "https://vagrantcloud.com"
+  },
+  "started_at": "2026-12-19T03:06:07+00:00",
+  "finished_at": "2026-12-19T10:03:08+00:00",
+  "limited": false,
+  "errors_logged": 0,
+  "boxes": 38084,
+  "registries": 17705,
+  "note": "moved from the flat data/ layout; times are the earliest and latest _fetched_at in the files"
+}

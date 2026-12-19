@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Mirror the public metadata of the HashiCorp Vagrant registry.
+"""Mirror the public metadata of a Vagrant registry.
 
-Only JSON metadata is fetched from the HCP Vagrant API. Box files are never
-requested.
+Only JSON metadata is fetched, from the site's HCP Vagrant API. Box files are
+never requested. The site is the HashiCorp registry unless --site (or
+VRM_SITE, or sites.toml) names another. Its data goes in a dated snapshot
+folder, data/<api host>/<date>/, with a snapshot.json saying where and when
+it came from. Without --snapshot or --new, an unfinished snapshot of the
+site is resumed; otherwise a new one is started.
 
 Phases (run in this order by `all`):
   index       search the registry three ways, write data/index.json
@@ -29,7 +33,10 @@ import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 
-API = "https://api.cloud.hashicorp.com/vagrant/2022-09-30"
+import sites
+from sites import fname
+
+API = sites.BUILTIN["hashicorp"]["api_url"]  # set from --site in main()
 UA = "vagrant-registry-metadata-mirror/1.0 (metadata only)"
 
 
@@ -211,21 +218,6 @@ def write_json(path, obj):
 def read_json(path):
     with open(path, encoding="utf-8") as f:
         return json.load(f)
-
-
-RESERVED = {"con", "prn", "aux", "nul"} | {f"{p}{i}" for p in ("com", "lpt") for i in range(10)}
-
-
-def fname(name):
-    """A file name Windows can store: '%' and trailing dots/spaces are %-encoded.
-    serve.py uses the same rule."""
-    s = name.replace("%", "%25")
-    tail = len(s) - len(s.rstrip(". "))
-    if tail:
-        s = s[: len(s) - tail] + "".join("%2E" if c == "." else "%20" for c in s[len(s) - tail:])
-    if s.split(".")[0].lower() in RESERVED:
-        s = "%" + format(ord(s[0]), "02X") + s[1:]
-    return s
 
 
 def box_path(data, reg, box):
@@ -418,7 +410,16 @@ def q(s):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("phase", choices=["all", "index", "boxes", "registries"])
-    ap.add_argument("--data", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+    ap.add_argument("--site", "--url", dest="site",
+                    help="site to scrape: its HCP API URL, or a name from sites.toml "
+                         "(default: VRM_SITE, else the sites.toml default, else hashicorp)")
+    ap.add_argument("--sites", metavar="FILE", help="site list (default: sites.toml next to this script)")
+    ap.add_argument("--data", default=sites.DEFAULT_DATA,
+                    help="data root; files go in <data>/<site>/<snapshot>/ (default: ./data)")
+    ap.add_argument("--snapshot", metavar="NAME",
+                    help="snapshot folder to write, created if missing (default: resume the newest "
+                         "unfinished one, else a new one named after today's date)")
+    ap.add_argument("--new", action="store_true", help="start a new dated snapshot even if one is unfinished")
     ap.add_argument("--rate", type=float, default=3.0, help="max requests per second (default 3)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--page-size", type=int, default=1000, help="search page size")
@@ -426,8 +427,17 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="only fetch the first N boxes/registries (testing)")
     a = ap.parse_args()
 
-    os.makedirs(a.data, exist_ok=True)
-    client = Client(a.data, a.rate)
+    global API
+    try:
+        site = sites.resolve(a.site, a.sites)
+        root = sites.claim(a.data, site)
+        data, meta, how = sites.open_snapshot(root, site, a.snapshot, a.new, limited=bool(a.limit))
+    except (sites.SiteError, OSError, ValueError) as e:
+        sites.fail(e)
+    API = site["api_url"]
+    print(f"site: {site.get('name') or '(url)'} {API}", flush=True)
+    print(f"snapshot: {how} {meta['snapshot']} -> {data}", flush=True)
+    client = Client(data, a.rate)
     t0 = time.monotonic()
 
     if a.limit:
@@ -436,16 +446,26 @@ def main():
         known_boxes = lambda d: full(d)[: a.limit]  # noqa: E731
 
     if a.phase in ("all", "index"):
-        phase_index(client, a.data, a.page_size)
+        phase_index(client, data, a.page_size)
     if a.phase in ("all", "boxes"):
-        phase_boxes(client, a.data, a.workers, a.refresh)
+        phase_boxes(client, data, a.workers, a.refresh)
     if a.phase in ("all", "registries"):
-        phase_registries(client, a.data, a.workers, a.refresh)
+        phase_registries(client, data, a.workers, a.refresh)
     if a.phase == "all":
-        phase_boxes(client, a.data, a.workers, False)  # boxes found only via registries
+        phase_boxes(client, data, a.workers, False)  # boxes found only via registries
 
     print(f"done: {client.count} requests in {(time.monotonic() - t0) / 60:.1f} min, "
           f"{client.net.outages} network outage(s)", flush=True)
+    if a.phase == "all" and not a.limit:
+        errors = 0
+        if os.path.exists(client.err_path):
+            with open(client.err_path, encoding="utf-8") as f:
+                errors = sum(1 for _ in f)
+        sites.finish_snapshot(data, errors_logged=errors,
+                              boxes=sum(len(fs) for _, _, fs in os.walk(os.path.join(data, "boxes"))),
+                              registries=len(os.listdir(os.path.join(data, "registries")))
+                              if os.path.isdir(os.path.join(data, "registries")) else 0)
+        print(f"snapshot {meta['snapshot']} finished ({errors} errors logged)", flush=True)
 
 
 if __name__ == "__main__":

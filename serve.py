@@ -9,6 +9,12 @@ Surfaces (same paths as upstream):
                                    404 by default: box files are not mirrored
                                    (--downloads upstream redirects to the real file)
 
+It serves one snapshot of one site: data/<site>/<snapshot>/. The site is
+chosen with --site (a name from sites.toml, an API URL, or the folder name),
+else VRM_SITE, else the sites.toml default (hashicorp). The snapshot is
+--snapshot NAME, else the newest finished one, else the newest.
+--list-sites shows what has been scraped.
+
 Every response allows any origin (CORS), so a browser app on another port can call it.
 Writes (POST/PUT/DELETE) answer 405.
 """
@@ -23,21 +29,11 @@ import urllib.parse
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import sites
+from sites import fname
+
 HCP = "/vagrant/2022-09-30"
-UPSTREAM_DL = "https://vagrantcloud.com/{r}/boxes/{b}/versions/{v}/providers/{p}/{a}/vagrant.box"
-
-RESERVED = {"con", "prn", "aux", "nul"} | {f"{p}{i}" for p in ("com", "lpt") for i in range(10)}
-
-
-def fname(name):
-    """Same rule as scrape.py: '%' and trailing dots/spaces are %-encoded."""
-    s = name.replace("%", "%25")
-    tail = len(s) - len(s.rstrip(". "))
-    if tail:
-        s = s[: len(s) - tail] + "".join("%2E" if c == "." else "%20" for c in s[len(s) - tail:])
-    if s.split(".")[0].lower() in RESERVED:
-        s = "%" + format(ord(s[0]), "02X") + s[1:]
-    return s
+BOX_PATH = "/{r}/boxes/{b}/versions/{v}/providers/{p}/{a}/vagrant.box"
 
 
 class NotFound(Exception):
@@ -62,8 +58,10 @@ class LRU:
 
 
 class Store:
-    def __init__(self, data):
+    def __init__(self, data, snapshot):
         self.data = data
+        self.snapshot = snapshot
+        self.site = snapshot["site"]
         with open(os.path.join(data, "index.json"), encoding="utf-8") as f:
             idx = json.load(f)
         self.fetched_at = idx.get("fetched_at")
@@ -364,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_root(self, qs):
         s = self.server.store
-        self.send(200, {"mock": "vagrant registry metadata", "fetched_at": s.fetched_at,
+        self.send(200, {"mock": "vagrant registry metadata", "site": s.site, "snapshot": s.snapshot, "fetched_at": s.fetched_at,
                         "boxes": len(s.index), "registries": len(s.reg_names),
                         "downloads": self.server.downloads,
                         "surfaces": [HCP + "/search", HCP + "/registry/{r}/box/{b}?expanded=true",
@@ -525,7 +523,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.vc_error(404, "box files are not mirrored by this mock (start it with --downloads upstream "
                                       "to redirect to the real file)")
         q = urllib.parse.quote
-        url = (arch.get("box_data") or {}).get("download_url") or UPSTREAM_DL.format(
+        url = (arch.get("box_data") or {}).get("download_url") or self.server.store.site["box_url"] + BOX_PATH.format(
             r=q(reg), b=q(box["name"]), v=q(ver["name"]), p=q(prov["name"]), a=q(arch["architecture_type"]))
         self.send(302, b"", headers={"Location": url})
 
@@ -566,7 +564,12 @@ ROUTES = [
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+    ap.add_argument("--site", help="site to serve: a name from sites.toml, its API URL, or its folder "
+                                   "under the data root (default: VRM_SITE, else the sites.toml default)")
+    ap.add_argument("--sites", metavar="FILE", help="site list (default: sites.toml next to this script)")
+    ap.add_argument("--data", default=sites.DEFAULT_DATA, help="data root (default: ./data)")
+    ap.add_argument("--snapshot", metavar="NAME", help="snapshot to serve (default: newest finished, else newest)")
+    ap.add_argument("--list-sites", action="store_true", help="list the scraped sites and snapshots, and exit")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--base-url", help="URL clients use to reach this server (default: from the Host header)")
@@ -575,10 +578,33 @@ def main():
     ap.add_argument("--quiet", action="store_true", help="no request log")
     a = ap.parse_args()
 
-    store = Store(a.data)
+    if a.list_sites:
+        found = sites.list_sites(a.data)
+        for folder, rec in found:
+            print(f"{folder}  ({rec.get('name') or 'no name'}: {rec.get('api_url')})")
+            for n, m in sites.list_snapshots(os.path.join(a.data, folder)):
+                state = f"finished {m['finished_at']}" if m.get("finished_at") else "unfinished"
+                print(f"    {n:24} started {m.get('started_at')}  {state}{'  (limited test)' if m.get('limited') else ''}")
+        if not found:
+            print(f"no scraped sites under {a.data}")
+        return 0
+    try:
+        if a.site and os.path.exists(os.path.join(a.data, a.site, "site.json")):
+            root = os.path.join(a.data, a.site)  # a folder name
+        else:
+            root = sites.site_dir(a.data, sites.resolve(a.site, a.sites))
+        data, snap = sites.pick_snapshot(root, a.snapshot)
+        if not os.path.exists(os.path.join(data, "index.json")):
+            raise sites.SiteError(f"snapshot {data} has no index.json yet")
+        store = Store(data, snap)
+    except (sites.SiteError, OSError, ValueError) as e:
+        sites.fail(e)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.store, srv.downloads, srv.quiet = store, a.downloads, a.quiet
     srv.base_url = a.base_url.rstrip("/") if a.base_url else None
+    print(f"site: {store.site.get('name') or '-'} {store.site['api_url']}", flush=True)
+    print(f"snapshot: {snap['snapshot']} ({'finished' if snap.get('finished_at') else 'unfinished'}) {data}",
+          flush=True)
     print(f"serving {len(store.index)} boxes / {len(store.reg_names)} registries "
           f"on http://{a.host}:{a.port} (downloads: {a.downloads})", flush=True)
     try:

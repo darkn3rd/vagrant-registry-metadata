@@ -6,18 +6,55 @@ never downloaded.
 
 Only Python 3 is needed; both scripts use the standard library alone.
 
+## Sites and snapshots
+
+Each registry scraped gets its own folder under `data/`, named after its API
+host, and each scrape goes in a dated snapshot folder inside it. Two sites, or
+two scrapes of one site, never write over each other.
+
+```
+data/
+  api.cloud.hashicorp.com/
+    site.json               the API this folder belongs to
+    2026-12-18/
+      snapshot.json         site, date, started_at, finished_at, counts
+      index.json  boxes/  registries/  errors.jsonl
+    2026-12-19-test/        a --limit run
+  localhost_8080/
+    ...
+```
+
+* **Site:** `--site NAME_OR_URL` (or `--url URL`), else `VRM_SITE`, else
+  `default` in [sites.toml](sites.toml), which is `hashicorp`. `NAME` is an
+  entry in `sites.toml`; a URL is the site's HCP API base, and a bare host
+  means `host/vagrant/2022-09-30`. A folder's `site.json` must name the same
+  API, or the scrape stops.
+* **Snapshot:** `--snapshot NAME` writes to that folder, creating it if
+  needed. `--new` starts a new one named after today's date (local time),
+  with `-2`, `-3`... when the name is taken. With neither, the newest
+  unfinished snapshot is resumed, else a new one is started.
+* A run with `--limit` is a test: its snapshot is named `<date>-test` and
+  marked `"limited": true`, and plain reruns never resume it.
+* A snapshot is finished when `scrape.py all` without `--limit` completes;
+  `snapshot.json` then gets `finished_at`, the counts, and the number of
+  errors logged. Adding to it later clears `finished_at` again.
+
 ## Fetch the metadata
 
 ```sh
-python scrape.py all          # all phases; resumable, skips files already saved
-python scrape.py boxes --refresh   # re-fetch every box
+python scrape.py all                                  # HashiCorp, into data/api.cloud.hashicorp.com/<date>/
+python scrape.py all --url http://localhost:8080      # another registry, into data/localhost_8080/<date>/
+python scrape.py all --site local-ovr                 # a site named in sites.toml
+python scrape.py boxes --limit 20                     # quick test, into <date>-test/
+python scrape.py all --new                            # a new snapshot even if one is unfinished
+python scrape.py boxes --refresh --snapshot 2026-12-18   # re-fetch every box of that snapshot
 ```
 
-| Phase | Requests | Writes |
+| Phase | Requests | Writes, in the snapshot folder |
 |---|---|---|
-| `index` | `/search`, sorted by `created_at` both ways, `downloads` and `updated_at` | `data/index.json` |
-| `boxes` | `/registry/{r}/box/{b}?expanded=true`, one per box | `data/boxes/{r}/{b}.json` |
-| `registries` | `/registry/{r}` and `/registry/{r}/boxes` | `data/registries/{r}.json` |
+| `index` | `/search`, sorted by `created_at` both ways, `downloads` and `updated_at` | `index.json` |
+| `boxes` | `/registry/{r}/box/{b}?expanded=true`, one per box | `boxes/{r}/{b}.json` |
+| `registries` | `/registry/{r}` and `/registry/{r}/boxes` | `registries/{r}.json` |
 
 `all` runs `index`, `boxes`, `registries`, then `boxes` again for boxes that
 only the registry listings showed (boxes with no released version are left
@@ -27,7 +64,7 @@ out of search).
   second (`--rate`), pauses when the `X-Hcp-Vagrant-Limit-Global-Remain`
   header runs low, and backs off on 429 and 5xx. A full run is roughly
   6–7 hours.
-* A request that still fails is logged in `data/errors.jsonl`. It never stops
+* A request that still fails is logged in the snapshot's `errors.jsonl`. It never stops
   the run; run the phase again to retry what is missing.
 
 ### Interrupted runs
@@ -49,8 +86,7 @@ Running the same command again picks up where the last run stopped.
 * Ctrl+C stops at once; what is saved stays saved.
 
 Without `--refresh`, a rerun only adds what is missing; it never updates
-files it already has. For a new snapshot, use `--refresh`, or an empty
-folder with `--data`.
+files it already has. For fresh data, start a new snapshot with `--new`.
 * Search sorted by `downloads` alone misses boxes: its page cursor is the
   download count, so ties at page edges and most boxes with 0 downloads are
   skipped. The `created_at` sort is the complete one.
@@ -66,10 +102,19 @@ external URL otherwise).
 ## Serve the mock API
 
 ```sh
-python serve.py                       # http://127.0.0.1:8090
+python serve.py                       # newest finished HashiCorp snapshot on http://127.0.0.1:8090
+python serve.py --list-sites          # every site and snapshot scraped
+python serve.py --site localhost_8080 --snapshot 2026-12-19-test --port 8091
 python serve.py --host 0.0.0.0 --port 8080 --base-url http://myhost:8080
 python serve.py --downloads upstream  # box file URLs redirect to the real files
 ```
+
+The server serves one snapshot of one site. `--site` takes a name from
+`sites.toml`, an API URL, or a folder name under `data/`, and defaults like
+the scraper's. `--snapshot` defaults to the newest finished snapshot, else
+the newest. `GET /` shows which site and snapshot are being served.
+`--downloads upstream` redirects to the site's `box_url` from `sites.toml`
+(`https://vagrantcloud.com` for HashiCorp), or to the API host.
 
 | Surface | Paths |
 |---|---|

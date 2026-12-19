@@ -10,8 +10,11 @@ Phases (run in this order by `all`):
   registries  GET /registry/{r} and /registry/{r}/boxes for every registry
               (finds boxes that search leaves out, e.g. with no release)
 
-Every phase is resumable: files that exist are skipped unless --refresh.
-Failures are logged to data/errors.jsonl and never stop the run.
+Every phase is resumable: files that exist are skipped unless --refresh,
+and a registry whose box listing was cut short is fetched again.
+When the network or the API goes away, all workers pause until it answers
+again instead of failing item after item. Requests that still fail are
+logged to data/errors.jsonl and never stop the run.
 """
 import argparse
 import json
@@ -23,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 
 API = "https://api.cloud.hashicorp.com/vagrant/2022-09-30"
@@ -64,9 +67,73 @@ class Limiter:
             self.pause_until = max(self.pause_until, time.monotonic() + seconds)
 
 
+class Network:
+    """Pauses every worker while the API is unreachable.
+
+    After `threshold` network failures in a row (from any worker), requests
+    stop and one thread probes the API, waiting longer each time, until it
+    answers. Attempts made during an outage do not count against an item's
+    retries, so a long outage costs time, not data.
+    """
+
+    def __init__(self, probe, threshold=5, first_wait=15, max_wait=300):
+        self.probe, self.threshold = probe, threshold
+        self.first_wait, self.max_wait = first_wait, max_wait
+        self.up = threading.Event()
+        self.up.set()
+        self.lock = threading.Lock()
+        self.fails = 0
+        self.outages = 0
+
+    def wait(self):
+        self.up.wait()
+
+    def ok(self):
+        with self.lock:
+            self.fails = 0
+
+    def failed(self, why):
+        """Record a failure; True if the network is now considered down."""
+        with self.lock:
+            self.fails += 1
+            if self.fails >= self.threshold and self.up.is_set():
+                self.up.clear()
+                self.outages += 1
+                threading.Thread(target=self._recover, args=(why,), daemon=True).start()
+            return not self.up.is_set()
+
+    def _recover(self, why):
+        t0 = time.monotonic()
+        print(f"  network: API unreachable ({why}); pausing until it answers", flush=True)
+        delay = self.first_wait
+        while True:
+            time.sleep(delay)
+            if self.probe():
+                break
+            print(f"  network: still unreachable after {(time.monotonic() - t0) / 60:.1f} min", flush=True)
+            delay = min(self.max_wait, delay * 2)
+        with self.lock:
+            self.fails = 0
+            self.up.set()
+        print(f"  network: back after {(time.monotonic() - t0) / 60:.1f} min; resuming", flush=True)
+
+
+def probe_api():
+    """True if the API answers at all (any status below 500)."""
+    req = urllib.request.Request(API + "/search?pagination.page_size=1", headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30):
+            return True
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+        return False
+
+
 class Client:
-    def __init__(self, data_dir, rate, retries=6):
+    def __init__(self, data_dir, rate, retries=6, network=None):
         self.limiter = Limiter(rate)
+        self.net = network or Network(probe_api)
         self.retries = retries
         self.err_path = os.path.join(data_dir, "errors.jsonl")
         self.err_lock = threading.Lock()
@@ -84,28 +151,39 @@ class Client:
         if params:
             url += "?" + urllib.parse.urlencode(params)
         last = None
-        for attempt in range(self.retries):
+        attempt = 0
+        while attempt < self.retries:
+            self.net.wait()
             self.limiter.wait()
             req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
             try:
                 with urllib.request.urlopen(req, timeout=120) as r:
                     self.limiter.observe(r.headers.get("X-Hcp-Vagrant-Limit-Global-Remain"))
                     body = r.read()
+                doc = json.loads(body.decode("utf-8"))
+                self.net.ok()
                 with self.count_lock:
                     self.count += 1
-                return 200, json.loads(body.decode("utf-8"))
+                return 200, doc
             except urllib.error.HTTPError as e:
                 self.limiter.observe(e.headers.get("X-Hcp-Vagrant-Limit-Global-Remain") if e.headers else None)
                 last = (e.code, e.reason)
                 if e.code in (400, 401, 403, 404):
+                    self.net.ok()
                     self.log_error(url, e.code, str(e.reason))
                     return e.code, None
                 wait = retry_after(e) or min(300, 5 * 2 ** attempt)
                 if e.code == 429:
+                    self.net.ok()
                     self.limiter.back_off(wait)
+                elif self.net.failed(f"HTTP {e.code}"):
+                    continue
             except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError, OSError) as e:
                 last = (None, repr(e))
                 wait = min(120, 3 * 2 ** attempt)
+                if self.net.failed(type(e).__name__):
+                    continue
+            attempt += 1
             time.sleep(wait + random.random())
         self.log_error(url, last[0], f"gave up after {self.retries} tries: {last[1]}")
         return last[0] or 0, None
@@ -169,7 +247,9 @@ def phase_index(client, data, page_size):
     if os.path.exists(path):
         for e in read_json(path)["boxes"]:
             entries[(e["registry_name"], e["box_name"])] = e
+    prev = read_json(path) if os.path.exists(path) else None
     before = len(entries)
+    complete, fetched = True, 0
     for sort in SORTS:
         token, pages, seen = "", 0, 0
         while True:
@@ -179,25 +259,37 @@ def phase_index(client, data, page_size):
             status, d = client.get("/search", params)
             if d is None:
                 print(f"  [{sort}] page {pages + 1} failed ({status}); moving on", flush=True)
+                complete = False
                 break
             boxes = d.get("boxes") or []
             for b in boxes:
                 entries[(b["registry_name"], b["box_name"])] = b
             pages += 1
+            fetched += 1
             seen += len(boxes)
             token = (d.get("pagination") or {}).get("next_page_token") or ""
             print(f"  [{sort}] page {pages}: +{len(boxes)} (total known {len(entries)})", flush=True)
             if not token or not boxes:
                 break
         print(f"  [{sort}] {seen} results", flush=True)
-    write_index(data, entries)
+    if not fetched:
+        print("index: no search page could be fetched; index.json left unchanged", flush=True)
+        return
+    if complete:
+        fetched_at = now_iso()
+    else:
+        fetched_at = (prev or {}).get("fetched_at")
+        print("index: WARNING some searches stopped early; new boxes were merged in, but "
+              "fetched_at keeps its last complete value and complete=false", flush=True)
+    write_index(data, entries, fetched_at, complete)
     print(f"index: {len(entries)} boxes ({len(entries) - before} new)", flush=True)
     check_case_collisions(entries)
 
 
-def write_index(data, entries):
+def write_index(data, entries, fetched_at, complete):
     boxes = sorted(entries.values(), key=lambda e: (e["registry_name"].lower(), e["box_name"].lower()))
-    write_json(os.path.join(data, "index.json"), {"fetched_at": now_iso(), "source": API, "boxes": boxes})
+    write_json(os.path.join(data, "index.json"),
+               {"fetched_at": fetched_at, "complete": complete, "source": API, "boxes": boxes})
 
 
 def check_case_collisions(entries):
@@ -239,9 +331,12 @@ def run_items(label, items, fn, workers):
     print(f"{label}: {total} to fetch", flush=True)
     done = ok = 0
     t0 = time.monotonic()
-    with ThreadPoolExecutor(workers) as ex:
-        futs = [ex.submit(fn, it) for it in items]
-        for f in as_completed(futs):
+    ex = ThreadPoolExecutor(workers)
+    pending = {ex.submit(fn, it) for it in items}
+    while pending:
+        # poll with a timeout so Ctrl+C is handled, also on Windows
+        finished, pending = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+        for f in finished:
             done += 1
             try:
                 ok += 1 if f.result() else 0
@@ -251,6 +346,7 @@ def run_items(label, items, fn, workers):
                 rate = done / max(1e-9, time.monotonic() - t0)
                 eta = (total - done) / rate if rate else 0
                 print(f"  {label}: {done}/{total} ok={ok} {rate * 60:.0f}/min eta {eta / 60:.0f} min", flush=True)
+    ex.shutdown()
 
 
 def phase_boxes(client, data, workers, refresh):
@@ -272,8 +368,16 @@ def phase_boxes(client, data, workers, refresh):
 
 def phase_registries(client, data, workers, refresh):
     regs = sorted({r for r, _ in known_boxes(data)}, key=str.lower)
-    todo = [r for r in regs if refresh or not os.path.exists(reg_path(data, r))]
-    print(f"registries: {len(regs)} known, {len(regs) - len(todo)} already saved", flush=True)
+    todo, partial = [], 0
+    for r in regs:
+        p = reg_path(data, r)
+        if refresh or not os.path.exists(p):
+            todo.append(r)
+        elif is_incomplete(p):
+            todo.append(r)
+            partial += 1
+    print(f"registries: {len(regs)} known, {len(regs) - len(todo)} already saved, "
+          f"{partial} incomplete to fetch again", flush=True)
 
     def fetch(reg):
         status, d = client.get(f"/registry/{q(reg)}")
@@ -298,6 +402,13 @@ def phase_registries(client, data, workers, refresh):
         return True
 
     run_items("registries", todo, fetch, workers)
+
+
+def is_incomplete(path):
+    try:
+        return bool(read_json(path).get("_incomplete"))
+    except (OSError, json.JSONDecodeError):
+        return True
 
 
 def q(s):
@@ -333,8 +444,14 @@ def main():
     if a.phase == "all":
         phase_boxes(client, a.data, a.workers, False)  # boxes found only via registries
 
-    print(f"done: {client.count} requests in {(time.monotonic() - t0) / 60:.1f} min", flush=True)
+    print(f"done: {client.count} requests in {(time.monotonic() - t0) / 60:.1f} min, "
+          f"{client.net.outages} network outage(s)", flush=True)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        # every file is written to .tmp and renamed, so stopping here loses nothing
+        print("\ninterrupted; files saved so far are kept, run the same command to resume", flush=True)
+        os._exit(130)

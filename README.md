@@ -29,6 +29,28 @@ out of search).
   6–7 hours.
 * A request that still fails is logged in `data/errors.jsonl`. It never stops
   the run; run the phase again to retry what is missing.
+
+### Interrupted runs
+
+Running the same command again picks up where the last run stopped.
+
+* Files are written to a `.tmp` file and renamed, so a box or registry file
+  is either complete or absent, even after a crash or power loss.
+* Existing box and registry files are skipped. A registry whose box listing
+  was cut short (`"_incomplete": true`) is fetched again.
+* When the network or the API goes down (5 network errors or 5xx answers in
+  a row), every worker pauses and the scraper checks the API every 15 s, up
+  to every 5 min, until it answers. Requests made during the outage don't
+  count against an item's retries, so items aren't written off while offline.
+* `index.json` has `fetched_at` and `complete`. `fetched_at` changes only when
+  every search ran to the end. If some stopped early, new boxes are still
+  merged in and `complete` is `false`. If no search page could be fetched,
+  the file is left as it was.
+* Ctrl+C stops at once; what is saved stays saved.
+
+Without `--refresh`, a rerun only adds what is missing; it never updates
+files it already has. For a new snapshot, use `--refresh`, or an empty
+folder with `--data`.
 * Search sorted by `downloads` alone misses boxes: its page cursor is the
   download count, so ties at page edges and most boxes with 0 downloads are
   skipped. The `created_at` sort is the complete one.

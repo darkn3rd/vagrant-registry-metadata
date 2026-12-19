@@ -1,0 +1,18 @@
+# Sites that scrape.py and serve.py can use with --site NAME (or VRM_SITE=NAME).
+# A full API URL works too, without an entry here.
+#
+#   api_url  the site's HCP Vagrant API base (a bare host means host/vagrant/2022-09-30)
+#   box_url  where box files are served, for serve.py --downloads upstream
+#            (default: the api_url host)
+#
+# Each site's data goes in its own folder under data/, named after the API host.
+
+default = "hashicorp"
+
+[sites.hashicorp]
+api_url = "https://api.cloud.hashicorp.com/vagrant/2022-09-30"
+box_url = "https://vagrantcloud.com"
+
+# An open-vagrant-registry server, for example:
+# [sites.local-ovr]
+# api_url = "http://localhost:8080/vagrant/2022-09-30"
